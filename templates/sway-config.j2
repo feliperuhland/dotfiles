@@ -12,7 +12,16 @@ gaps inner 5
 
 bindsym $mod+Return exec foot
 bindsym $mod+Shift+q kill
+{% if config.shell | default('waybar') == 'quickshell' %}
+# Quickshell (quickshell/): palette, workspace overview, notification history, stats
+bindsym $mod+d exec qs ipc call palette toggle
+bindsym $mod+tab exec qs ipc call overview toggle
+bindsym $mod+n exec qs ipc call notifications toggle
+bindsym $mod+Shift+n exec qs ipc call notifications openFeed
+bindsym $mod+i exec qs ipc call stats toggle
+{% else %}
 bindsym $mod+d exec fuzzel
+{% endif %}
 bindsym $mod+Shift+b exec dotfiles
 
 # focus
@@ -74,7 +83,7 @@ bindsym $mod+Shift+0 move container to workspace 10
 {% set default_workspaces = [[1, 2, 3, 4], [5, 6, 7], [8, 9, 10]] %}
 {% for m in config.monitors.docked_outputs %}
 {% for ws in m.workspaces | default(default_workspaces[loop.index0] if loop.index0 < 3 else []) %}
-workspace {{ ws }} output {{ m.name }}
+workspace {{ ws }} output "{{ m.name }}"
 {% endfor %}
 {% endfor %}
 
@@ -102,10 +111,17 @@ mode "resize" {
 }
 bindsym $mod+r mode "resize"
 
+{% if config.shell | default('waybar') == 'quickshell' %}
+# the Quickshell lock; falls back to swaylock (scripts/qs-lock)
+set $Locker $HOME/.local/bin/qs-lock
+{% else %}
 set $Locker swaylock -f -c 000000
+{% endif %}
 set $Sleep $HOME/.local/bin/power-sleep
-set $mode_system System (l) lock, (e) logout, (s) suspend, (h) hibernate, (r) reboot, (Shift+s) shutdown
+set $KeepAwake $HOME/.local/bin/keep-awake
+set $mode_system System (a) keep awake on/off, (l) lock, (e) logout, (s) suspend, (h) hibernate, (r) reboot, (Shift+s) shutdown
 mode "$mode_system" {
+    bindsym a exec $KeepAwake toggle, mode "default"
     bindsym l exec $Locker, mode "default"
     bindsym e exec swaymsg exit, mode "default"
     bindsym s exec $Sleep, mode "default"
@@ -152,33 +168,45 @@ bindsym XF86AudioPause exec playerctl pause
 bindsym XF86AudioNext exec playerctl next
 bindsym XF86AudioPrev exec playerctl previous
 
+{% if config.shell | default('waybar') == 'quickshell' %}
+# bar, notifications and lock in one process; -n keeps the running one on a
+# sway reload (it reloads its own files when they change)
+exec_always quickshell -n
+{% else %}
 bar {
     swaybar_command waybar
 }
+{% endif %}
 
 exec dotfiles
+{% if config.shell | default('waybar') != 'quickshell' %}
 
 exec mako
+{% endif %}
 
 exec_always pkill -x kanshi; exec kanshi
 
-# idle: per power state (docked/ac/battery) lock, then screens off, then
-# optionally sleep; see config.power in local_config.yaml. Every sleep
-# locks first via before-sleep, so bindings and the lid don't lock themselves.
-# The unconditional lock at the longest per-state time is a backstop: a state
-# change while idle (charger pulled, undocked) would otherwise skip every
-# state's check and never lock.
-set $PowerIs $HOME/.local/bin/power-state --is
+# idle: per power state (docked/ac/battery) screens off, then lock
+# lock_delay seconds later (input in between turns the screens back on
+# without a password), then optionally sleep; see config.power in
+# local_config.yaml. Every sleep locks first via before-sleep, so bindings
+# and the lid don't lock themselves. The unconditional lock at the longest
+# per-state time is a backstop: a state change while idle (charger pulled,
+# undocked) would otherwise skip every state's check and never lock.
+# Keep awake (system mode, a) skips every timeout; swayidle ignores the
+# logind inhibitor keep-awake holds, so $Idle checks it per timeout.
+set $Idle ! $KeepAwake status &&
+set $PowerIs $Idle $HOME/.local/bin/power-state --is
 exec_always pkill -x swayidle; exec swayidle -w \
-{% for state, secs in config.power.lock.items() %}
-    timeout {{ secs }} '$PowerIs {{ state }} && $Locker' \
-    timeout {{ secs + config.power.screen_off_delay }} '$PowerIs {{ state }} && swaymsg "output * power off"' \
+{% for state, secs in config.power.screen_off.items() %}
+    timeout {{ secs }} '$PowerIs {{ state }} && swaymsg "output * power off"' \
         resume 'swaymsg "output * power on"' \
+    timeout {{ secs + config.power.lock_delay }} '$PowerIs {{ state }} && $Locker' \
 {% endfor %}
 {% for state, secs in config.power.idle_sleep.items() %}
     timeout {{ secs }} '$PowerIs {{ state }} && $Sleep' \
 {% endfor %}
-    timeout {{ config.power.lock.values() | max }} '$Locker' \
+    timeout {{ (config.power.screen_off.values() | max) + config.power.lock_delay }} '$Idle $Locker' \
     before-sleep '$Locker' \
     after-resume 'swaymsg "output * power on"' \
     lock '$Locker'

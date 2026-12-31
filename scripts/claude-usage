@@ -1,0 +1,166 @@
+#!/bin/sh
+# Waybar JSON for Claude Code: "claude N agents M waiting 5H% 7D%w". Runs on
+# the host. Claude Code itself usually runs in docker containers that
+# bind-mount ~/.claude, where scripts/claude-hook keeps one file per session
+# in ~/.claude/waybar/sessions and scripts/claude-statusline one usage file
+# per session in ~/.claude/waybar/usage. A session whose container is gone
+# (or, on the host itself, whose process is gone) is dropped, and a container
+# counts once, as its session that changed last (/clear or a crash leaves old
+# ones behind); on the host that is once per process. The usage is
+# per account, so every session reports the same windows: per window take
+# the latest resets_at and, within it, the highest percentage (an idle
+# session's older numbers never win). A window past its resets_at is
+# dropped; with nothing to show the text is empty, which hides the module.
+#
+# Usage: claude-usage [WAIT_BG] [HIGH]
+#          WAIT_BG  background (hex, no #) behind "M waiting"
+#          HIGH     class "high" once a usage window reaches this percent
+#        claude-usage --list
+#          notification listing the sessions waiting for you: container name
+#          (from docker, nothing extra is written to ~/.claude) and how long
+#        claude-usage --json
+#          for the Quickshell shell: {agents, waiting, sessions: [{id, state,
+#          where, since, reason}] (waiting first, longest first; since in
+#          minutes; reason as claude-hook writes it),
+#          five_hour, seven_day: {used_percentage, resets_at} or null}
+
+BASE="$HOME/.claude/waybar"
+mode=bar
+case "${1:-}" in
+    --list) mode=list; shift ;;
+    --json) mode=json; shift ;;
+esac
+WAIT_BG=${1:-5c4400}
+HIGH=${2:-80}
+
+self=$(cat /proc/sys/kernel/hostname)
+# "hostname /name" of running containers; unknown when docker isn't reachable
+docker_ok=no
+if ids=$(docker ps -q 2>/dev/null); then
+    docker_ok=yes
+    running=$(printf '%s\n' "$ids" | xargs -r docker inspect \
+        --format '{{.Config.Hostname}} {{.Name}}' 2>/dev/null)
+fi
+
+# where a session runs, for --list
+where() {
+    if [ "$1" = "$self" ]; then
+        echo "host"
+    else
+        name=$(printf '%s\n' "$running" | awk -v h="$1" '$1 == h { print $2; exit }')
+        name=${name#/}
+        echo "${name:-$1}"
+    fi
+}
+
+now=$(date +%s)
+waiting_list=""
+sessions_list=""
+
+agents=0
+waiting=0
+found=""
+for f in "$BASE"/sessions/*; do
+    [ -f "$f" ] || continue
+    read -r state host pid reason < "$f" || continue
+    if [ "$host" = "$self" ]; then
+        alive=$([ -d "/proc/$pid" ] && echo yes)
+    elif [ "$docker_ok" = yes ]; then
+        alive=$(printf '%s\n' "$running" | cut -d' ' -f1 | grep -qxF "$host" && echo yes)
+    else
+        alive=yes # can't tell; SessionEnd still removes it
+    fi
+    # only files claude-hook could have written (any container can write here)
+    case "${f##*/}" in *[!A-Za-z0-9-]*) continue ;; esac
+    case "$state" in working|waiting) ;; *) continue ;; esac
+    case "$reason" in *[!A-Za-z0-9_:-]*) reason= ;; esac
+    if [ "$alive" != yes ]; then
+        rm -f "$f" # killed before SessionEnd ran
+        continue
+    fi
+    changed=$(stat -c %Y "$f" 2>/dev/null) || continue
+    [ "$host" = "$self" ] && key="$host/$pid" || key=$host
+    found="$found$changed $key $state $host ${f##*/} ${reason:--}
+"
+done
+
+# newest first, then only the first of each container
+while read -r changed key state host id reason; do
+    [ -n "$key" ] || continue
+    agents=$((agents + 1))
+    since=$(( (now - changed) / 60 ))
+    sessions_list="$sessions_list$state $since $(where "$host") $id $reason
+"
+    if [ "$state" = waiting ]; then
+        waiting=$((waiting + 1))
+        waiting_list="$waiting_list$since $(where "$host")
+"
+    fi
+done <<EOF
+$(printf '%s' "$found" | sort -rn | awk '!seen[$2]++')
+EOF
+
+if [ "$mode" = list ]; then
+    if [ "$waiting" -eq 0 ]; then
+        notify-send -a claude "Claude: nobody waiting" "$agents running"
+    else
+        body=$(printf '%s' "$waiting_list" | sort -rn | awk '{
+            m = $1; t = (m >= 60) ? sprintf("%dh%02dm", m / 60, m % 60) : m "m"
+            printf "%s  waiting %s\n", $2, t }')
+        notify-send -a claude "Claude: $waiting waiting for you" "$body"
+    fi
+    exit 0
+fi
+
+# usage files untouched for 8 days can only hold expired windows
+find "$BASE/usage" -maxdepth 1 -type f -mtime +8 -delete 2>/dev/null
+limits=$(cat "$BASE"/usage/* 2>/dev/null | jq -cs --argjson now "$now" '
+    def merged(k):
+        [ .[] | objects | .[k] | objects
+          | select((.resets_at | numbers) > $now and (.used_percentage | numbers) >= 0) ]
+        | if length == 0 then null else
+            (map(.resets_at) | max) as $r
+            # the same window reported a few seconds apart
+            | map(select(.resets_at >= $r - 300))
+            | {resets_at: $r, used_percentage: (map(.used_percentage) | max)}
+          end;
+    {five_hour: merged("five_hour"), seven_day: merged("seven_day")}
+' 2>/dev/null)
+[ -n "$limits" ] || limits='{}'
+
+if [ "$mode" = json ]; then
+    printf '%s' "$limits" | jq -c \
+        --argjson now "$now" --argjson agents "$agents" \
+        --argjson waiting "$waiting" --arg sessions "$sessions_list" '
+        def live(w): if w != null and (w.resets_at // 0) > $now then w else null end;
+        { agents: $agents, waiting: $waiting,
+          sessions: ($sessions | split("\n") | map(select(length > 0) | split(" ")
+                     | {state: .[0], since: (.[1] | tonumber), where: .[2], id: .[3], reason: .[4]})
+                     | sort_by([(if .state == "waiting" then 0 else 1 end), -.since])),
+          five_hour: live(.five_hour), seven_day: live(.seven_day) }
+    ' 2>/dev/null || echo '{"agents": 0, "waiting": 0, "sessions": [], "five_hour": null, "seven_day": null}'
+    exit 0
+fi
+
+printf '%s' "$limits" | jq -c \
+    --argjson now "$(date +%s)" --argjson high "$HIGH" \
+    --argjson agents "$agents" --argjson waiting "$waiting" --arg bg "$WAIT_BG" '
+    def live(w): if w != null and (w.resets_at // 0) > $now then w else null end;
+    def pct(w): w.used_percentage | floor;
+    def at(w): w.resets_at | strflocaltime("%Y-%m-%d %H:%M");
+    live(.five_hour) as $h | live(.seven_day) as $d
+    | [ (if $agents > 0 then "\($agents) agent\(if $agents == 1 then "" else "s" end)" else empty end),
+        (if $waiting > 0 then "<span background=\"#\($bg)\" weight=\"bold\"> \($waiting) waiting </span>" else empty end),
+        (if $h then "\(pct($h))%" else empty end),
+        (if $d then "\(pct($d))%w" else empty end) ] as $parts
+    | if ($parts | length) == 0 then {text: ""}
+      else {
+        text: ("claude " + ($parts | join(" "))),
+        tooltip: ([ "\($agents) running, \($waiting) waiting for you",
+                    (if $h then "5h: \(pct($h))%, resets \(at($h))" else empty end),
+                    (if $d then "7d: \(pct($d))%, resets \(at($d))" else empty end) ]
+                  | join("\n")),
+        class: (if ([$h, $d] | map(select(. != null) | .used_percentage) | max // 0) >= $high
+                then "high" else "normal" end)
+      } end
+' 2>/dev/null || echo '{"text": ""}'

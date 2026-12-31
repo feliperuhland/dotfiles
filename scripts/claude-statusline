@@ -1,0 +1,46 @@
+#!/bin/sh
+# Claude Code statusLine command (set in ~/.claude/settings.json by sync.yaml).
+# Runs wherever Claude Code runs, usually inside a docker container that
+# bind-mounts the host's ~/.claude, so it lives in ~/.claude/waybar/ and needs
+# nothing but POSIX sh (no jq).
+#
+# Saves only the 5-hour and weekly usage windows (used_percentage,
+# resets_at) to ~/.claude/waybar/usage/<session_id>, one file per session
+# since many containers run at once; the host's claude-usage merges them.
+# The rest of the input (paths, repo, session name, cost) is never written.
+# rate_limits arrives for claude.ai subscribers after a session's first API
+# response. Prints "[model] ctx N%".
+
+umask 077
+DIR="$HOME/.claude/waybar/usage"
+
+input=$(cat)
+
+# first match: session_id is a top-level field, before any nested data
+sid=$(printf '%s' "$input" | grep -o '"session_id" *: *"[^"]*"' | head -n1 \
+    | sed 's/.*: *"\(.*\)"$/\1/')
+
+# the two windows are flat objects: {"used_percentage": N, "resets_at": N};
+# anything else is not written
+window() {
+    w=$(printf '%s' "$input" | grep -o "\"$1\" *: *{[^{}]*}" | head -n1)
+    printf '%s' "$w" | grep -qE \
+        "^\"$1\" *: *\{ *(\"(used_percentage|resets_at)\" *: *[0-9.]+ *,? *)+\}$" \
+        && printf '%s' "$w"
+}
+five=$(window five_hour)
+week=$(window seven_day)
+case "$sid" in ""|*[!A-Za-z0-9-]*) ;; *)
+    if [ -n "$five$week" ]; then
+        mkdir -p "$DIR"
+        printf '{%s}\n' "$(printf '%s\n%s\n' "$five" "$week" | grep . | paste -sd, -)" \
+            > "$DIR/.$sid.$$" && mv "$DIR/.$sid.$$" "$DIR/$sid"
+    fi
+    ;;
+esac
+
+model=$(printf '%s' "$input" | grep -o '"display_name" *: *"[^"]*"' | head -n1 \
+    | sed 's/.*: *"\(.*\)"$/\1/')
+ctx=$(printf '%s' "$input" | grep -o '"used_percentage" *: *[0-9.]*' | head -n1 \
+    | sed 's/.*: *//; s/\..*//')
+printf '[%s] ctx %s%%\n' "${model:-?}" "${ctx:-0}"

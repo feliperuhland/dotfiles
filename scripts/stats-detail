@@ -1,0 +1,69 @@
+#!/bin/sh
+# More about one number of the Quickshell stats dropdown ($mod+i), one
+# "NAME<tab>VALUE" per line. The first line is KEY itself, so the reader knows
+# which question an answer belongs to.
+#
+# Usage: stats-detail cpu|ram|disk|temp
+#        stats-detail eth|wlan INTERFACE
+export LC_ALL=C
+
+row() { [ -z "$2" ] || printf '%s\t%s\n' "$1" "$2"; }
+mem() { awk -v k="$1:" '$1 == k { print $2 }' /proc/meminfo; }
+gib() { awk -v kb="$1" 'BEGIN { printf "%.1f GiB", kb / 1048576 }'; }
+bytes() { awk -v b="$1" 'BEGIN { printf "%.1f GiB", b / 1073741824 }'; }
+
+echo "$1"
+case "$1" in
+    cpu)
+        row load "$(cut -d' ' -f1-3 /proc/loadavg)"
+        row cores "$(nproc)"
+        # the second sample: the first one is the average since boot
+        top -b -n 2 -d 0.5 -w 200 | awk '
+            /^top -/ { sample++; head = 0; next }
+            sample == 2 && $1 == "PID" { for (i = 1; i <= NF; i++) if ($i == "%CPU") c = i; head = 1; next }
+            sample == 2 && head && $c > 0 && $NF != "top" && n++ < 5 { printf "%s\t%.0f%%\n", $NF, $c }'
+        ;;
+    ram)
+        total=$(mem MemTotal)
+        row used "$(gib $((total - $(mem MemAvailable)))) of $(gib "$total")"
+        swap=$(mem SwapTotal)
+        [ "$swap" -eq 0 ] || row swap "$(gib $((swap - $(mem SwapFree)))) of $(gib "$swap")"
+        # one line per program: browsers run many processes
+        ps -eo rss=,comm= | awk '
+            { kb = $1; $1 = ""; sub(/^ /, ""); sum[$0] += kb }
+            END { for (p in sum) if (sum[p] > 51200) printf "%d\t%s\n", sum[p], p }' | sort -rn | head -n 5 \
+            | awk -F'\t' '{ printf "%s\t%.1f GiB\n", $2, $1 / 1048576 }'
+        ;;
+    disk)
+        # one line per device: btrfs subvolumes and bind mounts repeat it
+        df -hP -x tmpfs -x devtmpfs -x efivarfs -x overlay 2>/dev/null | awk '
+            NR > 1 && !seen[$1]++ && n++ < 6 { printf "%s\t%s free of %s (%s)\n", $6, $4, $2, $5 }'
+        ;;
+    temp)
+        for f in /sys/class/hwmon/hwmon*/temp*_input; do
+            t=$(cat "$f" 2>/dev/null) && [ -n "$t" ] || continue
+            name=$(cat "${f%/*}/name" 2>/dev/null)
+            label=$(cat "${f%_input}_label" 2>/dev/null)
+            printf '%s\t%d°C\n' "$name${label:+ $label}" $((t / 1000))
+        done | sort -t "$(printf '\t')" -k2,2rn | head -n 8
+        ;;
+    eth|wlan)
+        dev=$2
+        [ -n "$dev" ] || exit 0
+        row interface "$dev"
+        row address "$(ip -o -4 addr show dev "$dev" 2>/dev/null | awk '{ print $4; exit }')"
+        row gateway "$(ip -4 route show default dev "$dev" 2>/dev/null | awk '{ print $3; exit }')"
+        if [ "$1" = eth ]; then
+            speed=$(cat "/sys/class/net/$dev/speed" 2>/dev/null)
+            [ "${speed:-0}" -le 0 ] || row speed "$speed Mb/s"
+        else
+            nmcli -t -f active,signal,rate,security dev wifi 2>/dev/null | awk -F: '
+                $1 == "yes" { printf "signal\t%s%%\nrate\t%s\nsecurity\t%s\n", $2, $3, $4; exit }'
+        fi
+        for d in rx tx; do
+            b=$(cat "/sys/class/net/$dev/statistics/${d}_bytes" 2>/dev/null) || continue
+            [ "$d" = rx ] && row received "$(bytes "$b")" || row sent "$(bytes "$b")"
+        done
+        ;;
+esac
+exit 0

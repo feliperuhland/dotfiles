@@ -1,0 +1,28 @@
+#!/bin/sh
+# Pending portage updates, one "name old -> new" per line (the format
+# pacman-contrib's checkupdates used, so waybar/quickshell parse it the
+# same way). Needs portage-utils (qatom) and the tree already synced
+# elsewhere (eix-sync, emerge-webrsync on a timer, ...), same assumption
+# checkupdates makes about the pacman db.
+set -e
+
+emerge --pretend --update --deep --newuse @world 2>/dev/null | awk '
+/^\[ebuild/ {
+    match($0, /\] [^ ]+/)
+    atom = substr($0, RSTART + 2, RLENGTH - 2)
+    sub(/::.*/, "", atom)
+    old = ""
+    if (match($0, /\[[^]]+\]/)) {
+        old = substr($0, RSTART + 1, RLENGTH - 2)
+        sub(/::.*/, "", old)
+    }
+    print atom, old
+}' | while read -r atom old; do
+    name=$(qatom -F '%{CATEGORY}/%{PN}' "$atom" 2>/dev/null) || continue
+    new=$(qatom -F '%{PV}' "$atom" 2>/dev/null)
+    if [ -n "$old" ]; then
+        echo "$name $(qatom -F '%{PV}' "$old" 2>/dev/null) -> $new"
+    else
+        echo "$name new -> $new"
+    fi
+done

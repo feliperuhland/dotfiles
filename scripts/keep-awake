@@ -1,0 +1,85 @@
+#!/bin/sh
+# Keep the machine awake: no screen off, lock or sleep from idle, and the
+# lid does nothing. A logind inhibitor (sleep + handle-lid-switch) blocks
+# sleep and the lid; swayidle checks `keep-awake status` before every
+# timeout, since it ignores logind inhibitors. Start it from the sway
+# session (binding or waybar) so polkit sees an active session.
+#
+# Usage: keep-awake toggle|on|off   change it, refresh waybar
+#        keep-awake status          exit 0 when on
+#        keep-awake waybar BG STATE=MIN...   JSON for the waybar custom module
+
+WHO=keep-awake
+SIGNAL=9 # waybar custom/awake "signal"
+LOCK="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/keep-awake.lock"
+
+pid() {
+    pgrep -f -- "^systemd-inhibit .*--who=$WHO( |$)" | head -n1
+}
+
+on() {
+    [ -n "$(pid)" ] && return 0
+    setsid -f systemd-inhibit --what=sleep:handle-lid-switch --mode=block \
+        --who="$WHO" --why="keep-awake toggle" sleep infinity >/dev/null 2>&1
+    # an inhibitor polkit refuses exits at once
+    sleep 0.3
+    if [ -z "$(pid)" ]; then
+        notify-send -u critical "keep-awake failed" \
+            "systemd-inhibit exited; run it in a terminal to see why"
+        return 1
+    fi
+}
+
+off() {
+    p=$(pid)
+    # killing the child ends systemd-inhibit, which releases the lock
+    [ -n "$p" ] && { pkill -P "$p"; kill "$p" 2>/dev/null; }
+    return 0
+}
+
+toggle() {
+    if [ -n "$(pid)" ]; then off; else on; fi
+}
+
+# on/off/toggle all do check-then-act on pid(); without this, two
+# near-simultaneous calls (a double-tap, a click racing a timer) can both
+# see no pid and both spawn systemd-inhibit, and off()/pid() only ever
+# look at (and kill) the first match, leaking the second inhibitor forever.
+with_lock() {
+    (
+        flock -w 5 9 || { echo "keep-awake: lock timeout" >&2; exit 1; }
+        "$@"
+    ) 9>"$LOCK"
+}
+
+refresh() {
+    pkill -RTMIN+$SIGNAL -x waybar 2>/dev/null || true
+    # the Quickshell bar (quickshell/Status.qml), when that is the shell
+    qs ipc call status refresh >/dev/null 2>&1 || true
+}
+
+# waybar BG STATE=MIN...: "awake on" on BG, or the idle sleep time for the
+# current power-state (the template passes config.power.idle_sleep in
+# minutes; a state not listed never sleeps)
+waybar_json() {
+    if [ -n "$(pid)" ]; then
+        printf '{"text": "<span background=\\"#%s\\" weight=\\"bold\\"> awake on </span>", "tooltip": "Keep awake: no screen off, lock, sleep or lid action"}\n' "$1"
+        return
+    fi
+    shift
+    state=$("$(dirname "$(realpath "$0")")/power-state")
+    text="no idle sleep"
+    for pair in "$@"; do
+        [ "${pair%%=*}" = "$state" ] && text="sleep in ${pair#*=} min"
+    done
+    printf '{"text": "%s", "tooltip": "%s: idle and lid rules apply"}\n' "$text" "$state"
+}
+
+case "${1:-}" in
+    on)     with_lock on; refresh ;;
+    off)    with_lock off; refresh ;;
+    toggle) with_lock toggle; refresh ;;
+    status) [ -n "$(pid)" ] ;;
+    waybar) shift; waybar_json "$@" ;;
+    *) echo "Usage: keep-awake toggle|on|off|status|waybar BG STATE=MIN..." >&2; exit 2 ;;
+esac

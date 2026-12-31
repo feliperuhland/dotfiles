@@ -1,0 +1,81 @@
+#!/bin/sh
+# Claude Code hook (all events wired by sync.yaml into ~/.claude/settings.json).
+# Runs wherever Claude Code runs, usually inside a docker container that
+# bind-mounts the host's ~/.claude, so it lives in ~/.claude/waybar/ and needs
+# nothing but POSIX sh (no jq, no ps).
+#
+# Keeps ~/.claude/waybar/sessions/<session_id> =
+# "<state> <hostname> <pid> <reason>":
+# state is working or waiting (for you: a permission prompt, a question, or
+# the turn is done); hostname is the container's, so the host's claude-usage
+# can tell whether that container still runs; pid is only meaningful when
+# hostname is the host's own; reason says why it waits (new, done, failed,
+# question, permission:TOOL) or is "-". Nothing else from the input is
+# written: no prompts, paths or commands. SessionEnd removes the file.
+
+umask 077
+DIR="$HOME/.claude/waybar/sessions"
+
+input=$(cat)
+
+# first match: the common fields come before any tool input
+field() {
+    printf '%s' "$input" | grep -o "\"$1\" *: *\"[^\"]*\"" | head -n1 \
+        | sed 's/.*: *"\(.*\)"$/\1/'
+}
+event=$(field hook_event_name)
+sid=$(field session_id)
+# used as a file name: only what a session UUID can hold
+case "$sid" in ""|*[!A-Za-z0-9-]*) exit 0 ;; esac
+
+ppid_of() {
+    sed -n 's/^PPid:[[:space:]]*//p' "/proc/$1/status" 2>/dev/null
+}
+
+# hooks give no PID: walk up to the claude (native) or node (npm) process
+claude_pid() {
+    p=$PPID
+    i=0
+    while [ -n "$p" ] && [ "$p" -ge 1 ] && [ $i -lt 8 ]; do
+        case "$(cat "/proc/$p/comm" 2>/dev/null)" in
+            claude|node) echo "$p"; return ;;
+        esac
+        p=$(ppid_of "$p")
+        i=$((i + 1))
+    done
+    echo "$PPID"
+}
+
+reason=-
+case "$event" in
+    SessionStart) reason=new ;;
+    Stop) reason=done ;;
+    StopFailure) reason=failed ;;
+    Elicitation) reason=question ;;
+    PermissionRequest)
+        tool=$(field tool_name)
+        case "$tool" in
+            AskUserQuestion) reason=question ;;
+            ""|*[!A-Za-z0-9_-]*) reason=permission ;;
+            *) reason=permission:$tool ;;
+        esac ;;
+esac
+
+case "$event" in
+    SessionEnd) rm -f "$DIR/$sid"; exit 0 ;;
+    SessionStart|Stop|StopFailure|PermissionRequest|Notification|Elicitation)
+        state=waiting ;;
+    UserPromptSubmit|PostToolUse|PostToolUseFailure|ElicitationResult)
+        state=working ;;
+    *) exit 0 ;;
+esac
+
+mkdir -p "$DIR"
+old=$(cat "$DIR/$sid" 2>/dev/null)
+[ "${old%% *}" = "$state" ] && exit 0
+host=$(cat /proc/sys/kernel/hostname)
+pid=${old#* }; pid=${pid#* }; pid=${pid%% *}
+[ -n "$old" ] && [ -d "/proc/$pid" ] || pid=$(claude_pid)
+printf '%s %s %s %s\n' "$state" "$host" "$pid" "$reason" > "$DIR/.$sid.$$" \
+    && mv "$DIR/.$sid.$$" "$DIR/$sid"
+exit 0

@@ -38,10 +38,45 @@
         - .config/waybar
         - .config/mako
         - .config/fuzzel
+        - .config/quickshell
         - .config/foot
         - .config/kanshi
         - .config/systemd/user
         - .local/bin
+
+    # No ~/Downloads, ~/Documents, ...: every XDG user dir is ~/Sandbox, and
+    # apps confined by SELinux (selinux/) get ~/Sandbox/<app> only.
+    # enabled=False stops xdg-user-dirs-update from recreating the defaults
+    # at login. Existing ones are left for you to empty and remove.
+    - name: Create ~/Sandbox
+      ansible.builtin.file:
+        path: "~/Sandbox"
+        state: directory
+        mode: "0700"
+
+    # one per app with a module in selinux/ granting ~/Sandbox/<app>
+    - name: Create the per-app Sandbox dirs
+      ansible.builtin.file:
+        path: "~/Sandbox/{{ item | basename | regex_replace('\\.te$', '') }}"
+        state: directory
+        mode: "0700"
+      with_fileglob: "{{ playbook_dir }}/selinux/*.te"
+
+    - name: XDG user dirs all point at ~/Sandbox
+      ansible.builtin.copy:
+        dest: "~/.config/user-dirs.dirs"
+        content: |
+          # Managed by dotfiles (sync.yaml).
+          {% for d in ['DESKTOP', 'DOWNLOAD', 'TEMPLATES', 'PUBLICSHARE', 'DOCUMENTS', 'MUSIC', 'PICTURES', 'VIDEOS'] %}
+          XDG_{{ d }}_DIR="$HOME/Sandbox"
+          {% endfor %}
+
+    - name: Keep xdg-user-dirs-update from recreating the default dirs
+      ansible.builtin.copy:
+        dest: "~/.config/user-dirs.conf"
+        content: |
+          # Managed by dotfiles (sync.yaml).
+          enabled=False
 
     - name: Check current ~/.config/nvim
       ansible.builtin.stat:
@@ -77,6 +112,7 @@
         - { src: "fuzzel-config",  name: "fuzzel.ini" }
         - { src: "foot-config",    name: "foot.ini" }
         - { src: "kanshi-config",  name: "kanshi-config" }
+        - { src: "quickshell-settings", name: "quickshell-Settings.qml" }
 
     - name: Symlink generated configs to HOME
       ansible.builtin.file:
@@ -92,6 +128,26 @@
         - { name: "fuzzel.ini",       dst: ".config/fuzzel/fuzzel.ini" }
         - { name: "foot.ini",         dst: ".config/foot/foot.ini" }
         - { name: "kanshi-config",    dst: ".config/kanshi/config" }
+        - { name: "quickshell-Settings.qml", dst: ".config/quickshell/Settings.qml" }
+
+    # Quickshell reads every .qml file in its directory; Settings.qml (colors,
+    # outputs) is the generated one above. Set config.shell: quickshell in
+    # local_config.yaml for sway to run it instead of waybar, mako and swaylock.
+    - name: Symlink the Quickshell config to ~/.config/quickshell
+      ansible.builtin.file:
+        src: "{{ item }}"
+        dest: "~/.config/quickshell/{{ item | basename }}"
+        state: link
+      with_fileglob: "{{ playbook_dir }}/quickshell/*.qml"
+
+    # renamed: their names are also types in QtQuick and Quickshell
+    - name: Remove the symlinks of renamed Quickshell files
+      ansible.builtin.file:
+        path: "~/.config/quickshell/{{ item }}"
+        state: absent
+      loop:
+        - Palette.qml
+        - Status.qml
 
     # force: replaces a stale plain copy of the script
     - name: Symlink the dotfiles command
@@ -110,8 +166,103 @@
         - check-drift
         - weather
         - euro
+        - pending-updates
         - power-state
         - power-sleep
+        - keep-awake
+        - claude-usage
+        - stats-detail
+        - qs-lock
+
+    # Claude Code runs in docker containers that bind-mount ~/.claude, so its
+    # hook and status line scripts are copies there (a symlink into this repo
+    # wouldn't resolve inside a container).
+    - name: Claude Code waybar directory
+      ansible.builtin.file:
+        path: "{{ lookup('env', 'HOME') }}/.claude/waybar"
+        state: directory
+        mode: "0700"
+
+    - name: Claude Code scripts into ~/.claude/waybar
+      ansible.builtin.copy:
+        src: "scripts/{{ item }}"
+        dest: "{{ lookup('env', 'HOME') }}/.claude/waybar/{{ item }}"
+        mode: "0755"
+      loop:
+        - claude-hook
+        - claude-statusline
+
+    # Merge the status line and session hooks into Claude Code's settings,
+    # keeping every other key and your own hooks. Hook entries that run a
+    # claude-hook are ours: drop them first, so a path change replaces them.
+    # The old cache held the whole status line input (paths, repo, session
+    # name); usage now goes to ~/.claude/waybar/usage/ with numbers only.
+    - name: Remove the old full Claude Code status line cache
+      ansible.builtin.file:
+        path: "{{ lookup('env', 'HOME') }}/.claude/waybar/statusline.json"
+        state: absent
+
+    # no_log/diff: settings.json can hold tokens and env values; keep them
+    # out of -v output and --diff (check-drift runs with --diff)
+    - name: Read Claude Code settings
+      ansible.builtin.slurp:
+        src: "{{ lookup('env', 'HOME') }}/.claude/settings.json"
+      register: claude_settings
+      failed_when: false
+      no_log: true
+
+    - name: Claude Code status line and hooks (feed waybar custom/claude)
+      vars:
+        # $HOME expands in the hook's shell, inside whichever container
+        claude_bin: "$HOME/.claude/waybar"
+        claude_hook: &claude_hook
+          hooks:
+            - type: command
+              command: "{{ claude_bin }}/claude-hook"
+              timeout: 5
+        claude_managed:
+          statusLine:
+            type: command
+            command: "{{ claude_bin }}/claude-statusline"
+          hooks:
+            SessionStart: [*claude_hook]
+            SessionEnd: [*claude_hook]
+            UserPromptSubmit: [*claude_hook]
+            PostToolUse: [*claude_hook]
+            PostToolUseFailure: [*claude_hook]
+            PermissionRequest: [*claude_hook]
+            Stop: [*claude_hook]
+            StopFailure: [*claude_hook]
+            Elicitation: [*claude_hook]
+            ElicitationResult: [*claude_hook]
+            Notification:
+              - matcher: "permission_prompt|idle_prompt|elicitation_dialog"
+                hooks:
+                  - type: command
+                    command: "{{ claude_bin }}/claude-hook"
+                    timeout: 5
+      no_log: true
+      diff: false
+      ansible.builtin.copy:
+        dest: "{{ lookup('env', 'HOME') }}/.claude/settings.json"
+        content: |-
+          {%- set cur = (claude_settings.content | b64decode | from_json)
+                        if claude_settings.content is defined else {} -%}
+          {%- set kept = {} -%}
+          {%- for event, groups in (cur.hooks | default({})).items() -%}
+          {%-   set own = [] -%}
+          {%-   for group in groups -%}
+          {%-     if not (group.hooks | default([]) | map(attribute='command')
+                          | select('search', '/claude-hook$') | list) -%}
+          {%-       set _ = own.append(group) -%}
+          {%-     endif -%}
+          {%-   endfor -%}
+          {%-   if own -%}{%- set _ = kept.update({event: own}) -%}{%- endif -%}
+          {%- endfor -%}
+          {{ cur | combine({'hooks': kept})
+             | combine(claude_managed, recursive=true, list_merge='append_rp')
+             | to_nice_json(indent=2, sort_keys=false) }}
+        mode: "0600"
 
     # A systemd user timer, not cron: no cron daemon is installed by default.
     - name: Drift-check service
@@ -119,7 +270,7 @@
         dest: "~/.config/systemd/user/dotfiles-drift.service"
         content: |
           [Unit]
-          Description=Check dotfiles for drift from templates/local_config.yaml
+          Description=Check dotfiles for drift from templates/ and local_config.yaml
 
           [Service]
           Type=oneshot
@@ -160,6 +311,11 @@
         state: absent
       when: crontab_bin.stat.exists
 
+    # From a text console or a shell started outside sway, SWAYSOCK is
+    # unset; fall back to the newest sway socket in the runtime dir.
     - name: Reload sway
-      ansible.builtin.command: swaymsg reload
+      ansible.builtin.shell: |
+        sock=${SWAYSOCK:-$(ls -t "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"/sway-ipc.*.sock 2>/dev/null | head -n1)}
+        [ -n "$sock" ] || { echo "no sway socket: is sway running?" >&2; exit 1; }
+        swaymsg -s "$sock" reload
       ignore_errors: true

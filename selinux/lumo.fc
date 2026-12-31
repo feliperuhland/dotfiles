@@ -1,0 +1,7 @@
+/usr/bin/lumo-desktop		--	gen_context(system_u:object_r:lumo_exec_t,s0)
+/usr/lib/lumo(/.*)?			gen_context(system_u:object_r:lumo_lib_t,s0)
+
+HOME_DIR/\.config/me\.proton\.lumo-app(/.*)?		gen_context(system_u:object_r:lumo_home_t,s0)
+HOME_DIR/\.local/share/me\.proton\.lumo-app(/.*)?	gen_context(system_u:object_r:lumo_home_t,s0)
+HOME_DIR/\.cache/me\.proton\.lumo-app(/.*)?		gen_context(system_u:object_r:lumo_home_t,s0)
+HOME_DIR/Sandbox/lumo(/.*)?				gen_context(system_u:object_r:lumo_home_t,s0)

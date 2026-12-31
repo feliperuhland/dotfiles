@@ -1,0 +1,23 @@
+#!/bin/sh
+# Lock the screen with the Quickshell lock (quickshell/Lock.qml) and return
+# only once sway confirms it covers every output, which is what swayidle -w
+# needs before sleep. If Quickshell isn't running or doesn't confirm in time,
+# lock with swaylock instead, so a broken shell never leaves the session open.
+#
+# Usage: qs-lock
+
+fallback() {
+    exec swaylock -f -c 000000
+}
+
+command -v qs >/dev/null 2>&1 || fallback
+qs ipc call lock lock >/dev/null 2>&1 || fallback
+
+# up to ~5 s for the compositor to confirm
+i=0
+while [ $i -lt 50 ]; do
+    [ "$(qs ipc call lock isSecure 2>/dev/null)" = true ] && exit 0
+    sleep 0.1
+    i=$((i + 1))
+done
+fallback

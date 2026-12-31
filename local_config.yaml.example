@@ -1,8 +1,13 @@
 ---
 config:
   background: ""
+  # waybar (waybar + mako + fuzzel + swaylock) or quickshell (quickshell/
+  # does all four; see README)
+  shell: waybar
   # waybar temperature turns red at this many degrees C (default 90)
   temp_critical: 90
+  # claude usage (bar and panel) turns red/"high" at this percent (default 80)
+  claude_usage_high: 80
   # waybar weather module; omit to hide it
   weather:
     label: city
@@ -12,13 +17,13 @@ config:
   eth_interface: eth0
   euro: false
   power:
-    # seconds idle before locking, per power-state (docked/ac/battery);
-    # screens power off screen_off_delay seconds after the lock
-    lock:
+    # seconds idle before the screens power off, per power-state
+    # (docked/ac/battery); the session locks lock_delay seconds later
+    screen_off:
       docked: 600
       ac: 300
       battery: 180
-    screen_off_delay: 30
+    lock_delay: 60
     # seconds idle before suspend-then-hibernate; omitted states never sleep
     idle_sleep:
       battery: 600
@@ -43,6 +48,12 @@ config:
     critical_battery_action: Hibernate
     # log the wakeup source of every resume (kernel pm_debug_messages)
     debug_wakeups: true
+  firewall:
+    # allow outbound Proton VPN ports (4446, 4454, 5228, TCP and UDP)
+    proton_vpn: false
+  # install and load the SELinux policy modules in selinux/ (dotfiles
+  # system); false removes the ones installed earlier
+  selinux: false
   colors:
     bg: "0f0f0f"
     fg: "e8e8e8"
@@ -53,6 +64,8 @@ config:
     laptop_output: eDP-1
     laptop_resolution: "1920x1080"
     docked_outputs:
+      # connector name, or "make model serial" from swaymsg -t get_outputs
+      # when connector names are unstable (DisplayLink, identical monitors)
       - name: DP-1
         resolution: "1920x1080"
         position: "0,0"

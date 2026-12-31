@@ -45,13 +45,19 @@ window#waybar {
 #pulseaudio,
 #custom-updates,
 #custom-weather,
-#custom-euro {
+#custom-euro,
+#custom-awake,
+#custom-claude {
     padding: 0 8px 0 0;
     color: #{{ config.colors.fg }};
 }
 
 #clock {
     font-weight: bold;
+}
+
+#custom-claude.high {
+    color: #{{ config.colors.critical_fg }};
 }
 
 #temperature.critical {

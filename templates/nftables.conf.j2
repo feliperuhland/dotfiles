@@ -1,0 +1,80 @@
+#!/usr/bin/nft -f
+# Managed by dotfiles (system.yaml): installed as /etc/nftables.conf.
+
+# Replace only this table, not `flush ruleset`: a reload must keep the
+# tables Docker adds for its own NAT and forwarding.
+table inet filter
+delete table inet filter
+
+table inet filter {
+
+  chain input {
+    type filter hook input priority 0;
+    policy drop;
+
+    # Allow loopback (local machine)
+    iif lo accept
+
+    # Allow already established connections
+    ct state established,related accept
+
+    # Allow ICMP (ping) and ICMPv6 (IPv6 needs it for neighbor discovery)
+    ip protocol icmp accept
+    ip6 nexthdr icmpv6 accept
+
+    # Allow SSH
+    tcp dport 22 ct state new accept
+
+    # Allow DHCP and DHCPv6 replies
+    udp sport 67 udp dport 68 accept
+    udp sport 547 udp dport 546 accept
+  }
+
+  chain forward {
+    type filter hook forward priority 0;
+    policy drop;
+
+    ct state established,related accept
+
+    # Docker bridges
+    iifname "docker0" oifname != "docker0" accept
+    oifname "docker0" iifname != "docker0" ct state established,related accept
+  }
+
+  chain output {
+    type filter hook output priority 0;
+    policy drop;
+
+    # Allow loopback
+    oif lo accept
+
+    # Allow established traffic
+    ct state established,related accept
+
+    # Allow ICMP and ICMPv6
+    ip protocol icmp accept
+    ip6 nexthdr icmpv6 accept
+
+    # Allow DHCP and DHCPv6 (lease renewals)
+    udp sport 68 udp dport 67 accept
+    udp sport 546 udp dport 547 accept
+
+    # Allow DNS
+    udp dport 53 accept
+    tcp dport 53 accept
+
+    # Allow SSH, HTTP/HTTPS (web browsing)
+    tcp dport {22, 80, 443} accept
+
+    # Allow NTP (time sync)
+    udp dport 123 accept
+
+{% if firewall.proton_vpn | default(false) | bool %}
+    # Allow Proton VPN
+    meta l4proto {tcp, udp} th dport {4446, 4454, 5228} accept
+
+{% endif %}
+    # Allow anything on the local network
+    ip daddr 192.168.0.0/16 accept
+  }
+}

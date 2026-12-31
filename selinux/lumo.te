@@ -1,0 +1,79 @@
+policy_module(dotfiles_lumo, 1.0.0)
+
+########################################
+#
+# Lumo by Proton (lumo-desktop, a Tauri/WebKitGTK app). Ported from the
+# AppArmor profile this repo used on Arch (see git history). SELinux has no
+# direct equivalent of AppArmor's path-based ix/Ux transitions or
+# dbus-message-level mediation, so this isn't a byte-for-byte port: it
+# fences the same directories (its own config/data/cache plus
+# ~/Sandbox/lumo, nothing else under $HOME; see lumo.fc) with type
+# enforcement instead, and leaves everything else to the base policy.
+#
+# Ships permissive (see below) until the logs are clean on this machine.
+# Point Lumo's allowed folders at ~/Sandbox/lumo, run it, then:
+#   ausearch -m avc -ts recent -c lumo-desktop   # what got denied
+#   audit2allow -a -w                            # explain a denial
+#   audit2allow -a -M dotfiles_lumo_local         # draft the missing rule,
+#                                                  # then fold it in here
+# and drop `permissive lumo_t;` once a session runs clean.
+#
+
+type lumo_t;
+type lumo_exec_t;
+application_domain(lumo_t, lumo_exec_t)
+
+type lumo_lib_t;
+files_type(lumo_lib_t)
+
+# its own config/data/cache dirs plus ~/Sandbox/lumo; see lumo.fc
+type lumo_home_t;
+userdom_user_home_content(lumo_home_t)
+
+permissive lumo_t;
+
+########################################
+#
+# lumo_t local policy
+#
+
+allow lumo_t self:process { fork signal_perms };
+allow lumo_t self:fifo_file rw_fifo_file_perms;
+allow lumo_t self:unix_stream_socket create_stream_socket_perms;
+allow lumo_t self:tcp_socket create_stream_socket_perms;
+allow lumo_t self:udp_socket create_socket_perms;
+allow lumo_t self:netlink_route_socket r_netlink_socket_perms;
+
+can_exec(lumo_t, lumo_lib_t)
+list_dirs_pattern(lumo_t, lumo_lib_t, lumo_lib_t)
+read_files_pattern(lumo_t, lumo_lib_t, lumo_lib_t)
+
+manage_dirs_pattern(lumo_t, lumo_home_t, lumo_home_t)
+manage_files_pattern(lumo_t, lumo_home_t, lumo_home_t)
+manage_lnk_files_pattern(lumo_t, lumo_home_t, lumo_home_t)
+userdom_search_user_home_dirs(lumo_t)
+
+corenet_tcp_connect_all_ports(lumo_t)
+corenet_udp_sendrecv_all_ports(lumo_t)
+corenet_tcp_sendrecv_generic_node(lumo_t)
+corenet_udp_sendrecv_generic_node(lumo_t)
+
+dbus_session_bus_client(lumo_t)
+
+files_read_etc_files(lumo_t)
+files_read_usr_files(lumo_t)
+miscfiles_read_fonts(lumo_t)
+miscfiles_read_certs(lumo_t)
+
+fs_getattr_cgroup(lumo_t)
+fs_search_cgroup_dirs(lumo_t)
+
+kernel_read_system_state(lumo_t)
+kernel_read_vm_overcommit_sysctl(lumo_t)
+
+dev_rw_video(lumo_t)
+dev_read_sysfs(lumo_t)
+
+# everything else this app needs (Wayland, GTK, portals, the tray, WebKit's
+# helper processes, xdg-open, ...) isn't in refpolicy's generic interfaces:
+# expect audit2allow to fill most of it in on first run, per the header.

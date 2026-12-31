@@ -1,6 +1,6 @@
 ---
-# System-level (root) config: lid/sleep policy and hibernation into a swap
-# file. Run by hand with `dotfiles system` (asks for the sudo password); it is
+# System-level (root) config: lid/sleep policy, hibernation into a swap
+# file, the nftables firewall and SELinux policy modules. Run by hand with `dotfiles system` (asks for the sudo password); it is
 # never part of the plain `dotfiles` sync that sway runs on startup.
 - hosts: localhost
   become: true
@@ -11,12 +11,20 @@
   vars:
     power: "{{ config.power }}"
     swapfile: "{{ config.power.hibernate.swapfile }}"
+    firewall: "{{ config.firewall | default({}) }}"
+    selinux: "{{ config.selinux | default(false) | bool }}"
+    # one <name>.te (and optional <name>.fc) per app in selinux/; each
+    # compiles into a module named dotfiles_<name>, so cleanup never
+    # touches a module this repo didn't install.
+    selinux_modules: >-
+      {{ query('fileglob', playbook_dir + '/selinux/*.te')
+         | map('basename') | map('regex_replace', '\.te$', '') | sort | list }}
     nl: "\n"
     # set when resume= is on the kernel command line through something other
     # than systemd-boot entries; otherwise the boot entries prove it
     cmdline_managed_elsewhere: "{{ config.power.hibernate.cmdline_managed_elsewhere | default(false) }}"
     hibernating_actions: [hibernate, hybrid-sleep, suspend-then-hibernate]
-    mkinitcpio_dropin: /etc/mkinitcpio.conf.d/zz-dotfiles-resume.conf
+    dracut_dropin: /etc/dracut.conf.d/50-dotfiles-resume.conf
   tasks:
     - name: Create systemd drop-in directories
       ansible.builtin.file:
@@ -76,53 +84,51 @@
 
     # initramfs
 
-    # HOOKS can span lines or be overridden in mkinitcpio.conf.d, so ask bash
-    # for the effective array (excluding our own drop-in).
-    - name: Read effective mkinitcpio HOOKS
+    # omit_dracutmodules can be set (and += appended to) in any
+    # /etc/dracut.conf.d/*.conf, so ask bash for the effective value
+    # (excluding our own drop-in). Unlike mkinitcpio, dracut's "resume"
+    # module is included by default; it only needs to not be omitted.
+    - name: Read effective dracut module omissions
       ansible.builtin.command:
         argv:
           - bash
           - -c
           - |
-            . /etc/mkinitcpio.conf
-            for f in /etc/mkinitcpio.conf.d/*.conf; do
+            [ -e /etc/dracut.conf ] && . /etc/dracut.conf
+            for f in /etc/dracut.conf.d/*.conf; do
                 [ -e "$f" ] && [ "$f" != "$1" ] && . "$f"
             done
-            echo "${HOOKS[*]}"
+            echo "$omit_dracutmodules"
           - bash
-          - "{{ mkinitcpio_dropin }}"
-      register: mkinitcpio_hooks
+          - "{{ dracut_dropin }}"
+      register: dracut_omit
       changed_when: false
 
-    - name: Create mkinitcpio drop-in directory
+    - name: The resume dracut module is omitted elsewhere
+      ansible.builtin.fail:
+        msg: >-
+          "resume" is in omit_dracutmodules (some /etc/dracut.conf.d/*.conf
+          other than {{ dracut_dropin }}); hibernation can't resume without
+          it. Remove that omission by hand and run `dotfiles system` again.
+      when: "'resume' in dracut_omit.stdout.split()"
+
+    - name: Create dracut drop-in directory
       ansible.builtin.file:
-        path: /etc/mkinitcpio.conf.d
+        path: /etc/dracut.conf.d
         state: directory
         mode: "0755"
 
-    # busybox initramfs only; the systemd hook resumes by itself. Appended at
-    # the end, after encrypt; root is mounted only after all hooks have run.
-    - name: Add the resume hook
+    # Nothing to add: the resume module is already included by default.
+    # This is only a marker so a rebuild triggers when resume_args change
+    # (e.g. the swap file was recreated) and to catch a rebuild lost to an
+    # earlier failed run (the drop-in is then unchanged, so nothing notifies).
+    - name: Resume marker for initramfs rebuild tracking
       ansible.builtin.copy:
-        dest: "{{ mkinitcpio_dropin }}"
-        content: "# Managed by dotfiles (system.yaml).{{ nl }}HOOKS+=(resume){{ nl }}"
+        dest: "{{ dracut_dropin }}"
+        content: "# Managed by dotfiles (system.yaml): {{ resume_args | join(' ') }}{{ nl }}"
         mode: "0644"
-      when: "'systemd' not in mkinitcpio_hooks.stdout.split() and 'resume' not in mkinitcpio_hooks.stdout.split()"
+      register: dracut_dropin_file
       notify: Rebuild initramfs
-
-    - name: Remove the resume hook drop-in where it isn't needed
-      ansible.builtin.file:
-        path: "{{ mkinitcpio_dropin }}"
-        state: absent
-      when: "'systemd' in mkinitcpio_hooks.stdout.split() or 'resume' in mkinitcpio_hooks.stdout.split()"
-      notify: Rebuild initramfs
-
-    # Catches a rebuild lost to an earlier failed run: the drop-in is then
-    # unchanged, so nothing above notifies.
-    - name: Check the resume hook drop-in
-      ansible.builtin.stat:
-        path: "{{ mkinitcpio_dropin }}"
-      register: dropin_stat
 
     - name: Find initramfs images
       ansible.builtin.find:
@@ -130,13 +136,13 @@
         patterns: "initramfs-*.img"
       register: initramfs_images
 
-    - name: Initramfs is older than the resume hook drop-in
+    - name: Initramfs is older than the resume marker
       ansible.builtin.debug:
         msg: rebuilding initramfs
       changed_when: true
       when: >-
-        dropin_stat.stat.exists and initramfs_images.files | length > 0
-        and (initramfs_images.files | map(attribute='mtime') | min) < dropin_stat.stat.mtime
+        initramfs_images.files | length > 0
+        and (initramfs_images.files | map(attribute='mtime') | min) < dracut_dropin_file.stat.mtime
       notify: Rebuild initramfs
 
     # kernel command line (systemd-boot)
@@ -257,6 +263,146 @@
         msg: "UPower isn't installed; nothing hibernates at critical battery."
       when: not upower_conf.stat.exists
 
+    # firewall
+
+    - name: Check nft
+      ansible.builtin.stat:
+        path: /usr/bin/nft
+      register: nft_bin
+
+    - name: Firewall ruleset
+      ansible.builtin.template:
+        src: templates/nftables.conf.j2
+        dest: /etc/nftables.conf
+        mode: "0644"
+        backup: true
+        validate: nft -c -f %s
+      when: nft_bin.stat.exists
+      notify: Reload nftables
+
+    - name: Load the firewall on boot
+      ansible.builtin.systemd_service:
+        name: nftables
+        enabled: true
+        state: started
+      when: nft_bin.stat.exists
+
+    - name: Warn if nftables is missing
+      ansible.builtin.debug:
+        msg: "nftables isn't installed; no firewall is applied."
+      when: not nft_bin.stat.exists
+
+    # SELinux (config.selinux): each <name>.te (and optional <name>.fc) in
+    # selinux/ is compiled with the devel Makefile and loaded as module
+    # dotfiles_<name>, removed again once deleted from the repo or once
+    # config.selinux is false. Unlike the AppArmor profiles this repo used
+    # on Arch, a module's permissive-ness (a `permissive <type>;` line in
+    # its .te) is compiled in, so there's no separate complain-mode flag to
+    # drift from the kernel's view: reinstalling the module fixes that by
+    # itself. The kernel side (selinux=1 security=selinux on the command
+    # line, and an initial full relabel) is left to you.
+
+    - name: Check semodule
+      ansible.builtin.stat:
+        path: /usr/sbin/semodule
+      register: semodule_bin
+
+    - name: Check SELinux in the kernel
+      ansible.builtin.stat:
+        path: /sys/fs/selinux
+      register: selinux_kernel
+
+    - name: SELinux module build directory
+      ansible.builtin.file:
+        path: /tmp/dotfiles-selinux-build
+        state: directory
+        mode: "0700"
+      when: selinux and semodule_bin.stat.exists
+
+    - name: Copy SELinux module sources
+      ansible.builtin.copy:
+        src: "{{ item }}"
+        dest: "/tmp/dotfiles-selinux-build/{{ item | basename }}"
+      with_fileglob: "{{ playbook_dir }}/selinux/*.te"
+      when: selinux and semodule_bin.stat.exists
+
+    - name: Copy SELinux module file contexts
+      ansible.builtin.copy:
+        src: "{{ item }}"
+        dest: "/tmp/dotfiles-selinux-build/{{ item | basename }}"
+      with_fileglob: "{{ playbook_dir }}/selinux/*.fc"
+      when: selinux and semodule_bin.stat.exists
+
+    - name: Compile SELinux modules
+      ansible.builtin.command: make -f /usr/share/selinux/devel/Makefile
+      args:
+        chdir: /tmp/dotfiles-selinux-build
+      when: selinux and semodule_bin.stat.exists and selinux_modules | length > 0
+      changed_when: true
+
+    - name: Load SELinux modules
+      ansible.builtin.command: semodule -i /tmp/dotfiles-selinux-build/{{ item }}.pp
+      loop: "{{ selinux_modules }}"
+      when: selinux and semodule_bin.stat.exists
+      changed_when: true
+
+    # New file contexts only take effect on files that already exist once
+    # relabeled; restrict the relabel to the paths these modules can touch.
+    - name: Relabel confined app paths under $HOME
+      ansible.builtin.command: restorecon -RF "{{ lookup('env', 'HOME') }}/{{ item }}"
+      loop:
+        - Sandbox
+        - .config
+        - .local/share
+        - .cache
+      when: selinux and semodule_bin.stat.exists and selinux_kernel.stat.exists and selinux_modules | length > 0
+      changed_when: true
+      failed_when: false
+
+    - name: Remove the SELinux build directory
+      ansible.builtin.file:
+        path: /tmp/dotfiles-selinux-build
+        state: absent
+      when: semodule_bin.stat.exists
+
+    - name: List installed SELinux modules
+      ansible.builtin.command: semodule -l
+      register: selinux_installed
+      changed_when: false
+      when: semodule_bin.stat.exists
+
+    - name: Pick SELinux modules no longer in the repo
+      ansible.builtin.set_fact:
+        selinux_stale: >-
+          {{ (selinux_installed.stdout_lines | default([])
+          | select('match', '^dotfiles_')
+          | map('regex_replace', '^dotfiles_', ''))
+          | difference(selinux_modules if selinux else [])
+          | list }}
+
+    # Fails (ignored) when the module isn't loaded, e.g. never was.
+    - name: Unload SELinux modules no longer in the repo
+      ansible.builtin.command: semodule -r dotfiles_{{ item }}
+      loop: "{{ selinux_stale }}"
+      when: semodule_bin.stat.exists
+      changed_when: true
+      failed_when: false
+
+    - name: Warn if SELinux tooling is missing
+      ansible.builtin.debug:
+        msg: "semodule isn't installed; no SELinux policy modules are applied."
+      when: selinux and not semodule_bin.stat.exists
+
+    - name: Warn if the kernel doesn't run SELinux
+      ansible.builtin.debug:
+        msg: >-
+          SELinux isn't active in the kernel: policy modules are installed
+          but not enforced. Switch to Gentoo's selinux profile, add
+          selinux=1 security=selinux to the kernel command line, relabel
+          the filesystem (touch /.autorelabel and reboot) and run
+          `dotfiles system` again.
+      when: selinux and semodule_bin.stat.exists and not selinux_kernel.stat.exists
+
     # lid and sleep policy, last: a lid action logind can't carry out does
     # nothing at all, so hibernating actions become suspend until the kernel
     # offers hibernation and resume= is known to be on the kernel command line.
@@ -321,12 +467,17 @@
       ansible.builtin.command: systemctl kill -s HUP systemd-logind
 
     - name: Rebuild initramfs
-      ansible.builtin.command: mkinitcpio -P
+      ansible.builtin.command: dracut --regenerate-all --force
 
     - name: Restart upower
       ansible.builtin.systemd_service:
         name: upower
         state: restarted
+
+    - name: Reload nftables
+      ansible.builtin.systemd_service:
+        name: nftables
+        state: reloaded
 
     - name: Apply pm debug tmpfile
       ansible.builtin.command: systemd-tmpfiles --create /etc/tmpfiles.d/50-dotfiles-pm-debug.conf

@@ -26,11 +26,13 @@
         "temperature",
         "pulseaudio",
         "custom/updates",
+        "custom/claude",
+        "custom/awake",
         "tray",
         "clock"
     ],
     "custom/os": {
-        "exec": "echo 'arch<span color=\"#{{ config.colors.dim }}\">|</span>'$(uname -r)",
+        "exec": "echo 'gentoo<span color=\"#{{ config.colors.dim }}\">|</span>'$(uname -r)",
         "interval": "once",
         "tooltip": false
     },
@@ -98,10 +100,25 @@
         "tooltip": false
     },
     "custom/updates": {
-        "exec": "checkupdates 2>/dev/null | wc -l | awk '$1 > 0 { print \"pkg \" $1 }'",
+        "exec": "$HOME/.local/bin/pending-updates 2>/dev/null | wc -l | awk '$1 > 0 { print \"pkg \" $1 }'",
         "format": "<span color=\"#{{ config.colors.dim }}\">|</span> {}",
         "interval": 1800,
         "tooltip": false
+    },
+    "custom/claude": {
+        "exec": "$HOME/.local/bin/claude-usage {{ config.colors.awake_bg | default('5c4400') }} {{ config.claude_usage_high | default(80) }}",
+        "return-type": "json",
+        "format": "<span color=\"#{{ config.colors.dim }}\">|</span> {}",
+        "interval": 5,
+        "on-click": "$HOME/.local/bin/claude-usage --list"
+    },
+    "custom/awake": {
+        "exec": "$HOME/.local/bin/keep-awake waybar {{ config.colors.awake_bg | default('5c4400') }}{% for state, secs in config.power.idle_sleep.items() %} {{ state }}={{ (secs / 60) | round | int }}{% endfor %}",
+        "return-type": "json",
+        "format": "<span color=\"#{{ config.colors.dim }}\">|</span> {}",
+        "interval": 30,
+        "signal": 9,
+        "on-click": "$HOME/.local/bin/keep-awake toggle"
     },
 {% if config.weather is defined %}
     "custom/weather": {

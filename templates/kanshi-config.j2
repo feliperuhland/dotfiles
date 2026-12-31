@@ -11,15 +11,33 @@ profile "external" {
     output * enable
 }
 
+# Docked outputs may be named by "make model serial" (swaymsg -t get_outputs)
+# instead of connector: DisplayLink's DVI-I-N names follow evdi probe order
+# and swap between boots. kanshi matches that as a substring of the
+# description, sway's `workspace output` as the exact identifier.
 profile "docked" {
     output {{ config.monitors.laptop_output }} disable
 {% for m in config.monitors.docked_outputs %}
-    output {{ m.name }} enable mode {{ m.resolution }} position {{ m.position }}{% if m.scale is defined %} scale {{ m.scale }}{% endif %}{% if m.transform is defined %} transform {{ m.transform }}{% endif %}
+    output "{{ m.name }}" enable mode {{ m.resolution }} position {{ m.position }}{% if m.scale is defined %} scale {{ m.scale }}{% endif %}{% if m.transform is defined %} transform {{ m.transform }}{% endif %}
 
+{% endfor %}
+{# sway's `workspace output` only places new workspaces, so move existing
+   ones (created while names were swapped) home. One swaymsg, ';'-separated:
+   a workspace that doesn't exist fails alone, and focus runs last. Same
+   defaults as sway-config.j2. #}
+{% set default_workspaces = [[1, 2, 3, 4], [5, 6, 7], [8, 9, 10]] %}
+{% set ns = namespace(cmds=[]) %}
+{% for m in config.monitors.docked_outputs %}
+{% for ws in m.workspaces | default(default_workspaces[loop.index0] if loop.index0 < 3 else []) %}
+{% set ns.cmds = ns.cmds + ['[workspace="^' ~ ws ~ '$"] move workspace to output "' ~ m.name ~ '"'] %}
+{% endfor %}
 {% endfor %}
 {% for m in config.monitors.docked_outputs %}
 {% if m.primary is defined and m.primary %}
-    exec swaymsg focus output {{ m.name }}
+{% set ns.cmds = ns.cmds + ['focus output "' ~ m.name ~ '"'] %}
 {% endif %}
 {% endfor %}
+{% if ns.cmds %}
+    exec swaymsg '{{ ns.cmds | join("; ") }}'
+{% endif %}
 }
