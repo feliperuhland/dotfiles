@@ -21,10 +21,20 @@ Scope {
     property string status: ""
     property bool busy: false
 
+    // The surface below is a component, created once per output while locked:
+    // its ids (input) don't exist out here, and using one throws. Each
+    // surface empties its own input on this signal.
+    signal inputCleared
+
+    function clearInput() {
+        password = "";
+        inputCleared();
+    }
+
     function lock() {
         if (sessionLock.locked)
             return;
-        input.text = "";
+        clearInput();
         status = "";
         busy = false;
         sessionLock.locked = true;
@@ -52,7 +62,7 @@ Scope {
 
         onCompleted: result => {
             root.busy = false;
-            input.text = "";
+            root.clearInput();
             if (result === PamResult.Success) {
                 sessionLock.locked = false;
                 SystemStatus.refresh();
@@ -63,7 +73,7 @@ Scope {
 
         onError: err => {
             root.busy = false;
-            input.text = "";
+            root.clearInput();
             root.status = "pam error, see journalctl";
         }
     }
@@ -133,7 +143,7 @@ Scope {
                         // keystroke (QML drops a property's binding when
                         // something assigns to it imperatively), so
                         // clearing root.password elsewhere wouldn't clear
-                        // what's shown; clear input.text directly instead.
+                        // what's shown; root.clearInput() does both.
                         onTextChanged: {
                             root.password = text;
                             if (text !== "")
@@ -141,6 +151,13 @@ Scope {
                         }
                         onAccepted: root.submit()
                         Keys.onEscapePressed: input.text = ""
+
+                        Connections {
+                            target: root
+                            function onInputCleared() {
+                                input.text = "";
+                            }
+                        }
 
                         Text {
                             visible: input.text === ""
