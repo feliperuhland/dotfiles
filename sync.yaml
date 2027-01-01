@@ -2,6 +2,26 @@
 - hosts: localhost
   vars_files:
     - local_config.yaml
+  vars:
+    # sway only ever execs one of them (see templates/sway-config.j2); the
+    # waybar/mako/fuzzel config files are otherwise generated and symlinked
+    # unconditionally so switching `shell:` back and forth needs no other
+    # setup. If you're quickshell-only, using_waybar: false skips creating
+    # them and removes any already on disk from an earlier waybar run.
+    using_waybar: "{{ (config.shell | default('waybar')) == 'waybar' }}"
+    generated_links_always:
+      - { name: "sway-config",      dst: ".config/sway/config" }
+      - { name: "zshrc",            dst: ".zshrc" }
+      - { name: "foot.ini",         dst: ".config/foot/foot.ini" }
+      - { name: "kanshi-config",    dst: ".config/kanshi/config" }
+      - { name: "cdf.conf",         dst: ".config/cdf/cdf.conf" }
+      - { name: "quickshell-Settings.qml", dst: ".config/quickshell/Settings.qml" }
+    generated_links_waybar:
+      - { name: "waybar-config",    dst: ".config/waybar/config" }
+      - { name: "waybar-style.css", dst: ".config/waybar/style.css" }
+      - { name: "mako-config",      dst: ".config/mako/config" }
+      - { name: "fuzzel.ini",       dst: ".config/fuzzel/fuzzel.ini" }
+    generated_links: "{{ generated_links_always + (generated_links_waybar if using_waybar else []) }}"
   tasks:
     - name: Create generated directory
       ansible.builtin.file:
@@ -29,21 +49,51 @@
         label: "{{ item.item }}"
       when: item.stat.islnk | default(false) and item.stat.lnk_source.startswith(playbook_dir ~ '/')
 
+    # quickshell-only (using_waybar: false): drop the waybar/mako/fuzzel
+    # symlinks from an earlier waybar run, same as the removed-configs
+    # check above; the directories and any other files in them are left
+    # alone.
+    - name: Check waybar/mako/fuzzel symlinks
+      ansible.builtin.stat:
+        path: "~/{{ item.dst }}"
+        follow: false
+      loop: "{{ generated_links_waybar }}"
+      loop_control:
+        label: "{{ item.dst }}"
+      register: waybar_links_stat
+      when: not using_waybar
+
+    - name: Remove stale waybar/mako/fuzzel symlinks
+      ansible.builtin.file:
+        path: "{{ item.stat.path }}"
+        state: absent
+      loop: "{{ waybar_links_stat.results | default([]) }}"
+      loop_control:
+        label: "{{ item.item.dst }}"
+      when: not using_waybar and item.stat.islnk | default(false) and item.stat.lnk_source.startswith(playbook_dir ~ '/')
+
     - name: Create necessary directories
       ansible.builtin.file:
         path: "~/{{ item }}"
         state: directory
       loop:
         - .config/sway
-        - .config/waybar
-        - .config/mako
-        - .config/fuzzel
         - .config/quickshell
         - .config/foot
         - .config/kanshi
         - .config/cdf
         - .config/systemd/user
         - .local/bin
+
+    - name: Create waybar/mako/fuzzel directories
+      ansible.builtin.file:
+        path: "~/{{ item }}"
+        state: directory
+      loop:
+        - .config/waybar
+        - .config/mako
+        - .config/fuzzel
+      when: using_waybar
 
     # No ~/Downloads, ~/Documents, ...: every XDG user dir is ~/Sandbox, and
     # apps confined by SELinux (selinux/) get ~/Sandbox/<app> only.
@@ -106,32 +156,53 @@
         dest: "{{ playbook_dir }}/generated/{{ item.name }}"
       loop:
         - { src: "sway-config",    name: "sway-config" }
-        - { src: "waybar-config",  name: "waybar-config" }
-        - { src: "waybar-style",   name: "waybar-style.css" }
-        - { src: "mako-config",    name: "mako-config" }
         - { src: "zsh-config",     name: "zshrc" }
-        - { src: "fuzzel-config",  name: "fuzzel.ini" }
         - { src: "foot-config",    name: "foot.ini" }
         - { src: "kanshi-config",  name: "kanshi-config" }
         - { src: "cdf-config",     name: "cdf.conf" }
         - { src: "quickshell-settings", name: "quickshell-Settings.qml" }
+
+    - name: Generate waybar/mako/fuzzel config files into generated/
+      template:
+        src: "templates/{{ item.src }}.j2"
+        dest: "{{ playbook_dir }}/generated/{{ item.name }}"
+      loop:
+        - { src: "waybar-config",  name: "waybar-config" }
+        - { src: "waybar-style",   name: "waybar-style.css" }
+        - { src: "mako-config",    name: "mako-config" }
+        - { src: "fuzzel-config",  name: "fuzzel.ini" }
+      when: using_waybar
+
+    # A real file here (hand-written before adopting dotfiles, or restored
+    # from a backup) would make `file: state: link` below refuse to touch
+    # it; move it aside once instead of discarding it, same as the nvim
+    # config directory above.
+    - name: Check generated config destinations
+      ansible.builtin.stat:
+        path: "~/{{ item.dst }}"
+        follow: false
+      loop: "{{ generated_links }}"
+      loop_control:
+        label: "{{ item.dst }}"
+      register: generated_dest_stat
+
+    - name: Back up pre-existing real config files
+      ansible.builtin.command:
+        argv:
+          - mv
+          - "{{ item.stat.path }}"
+          - "{{ item.stat.path }}.pre-dotfiles-{{ now(fmt='%Y-%m-%d-%H%M%S') }}"
+      loop: "{{ generated_dest_stat.results }}"
+      loop_control:
+        label: "{{ item.item.dst }}"
+      when: item.stat.exists and not item.stat.islnk
 
     - name: Symlink generated configs to HOME
       ansible.builtin.file:
         src: "{{ playbook_dir }}/generated/{{ item.name }}"
         dest: "~/{{ item.dst }}"
         state: link
-      loop:
-        - { name: "sway-config",      dst: ".config/sway/config" }
-        - { name: "waybar-config",    dst: ".config/waybar/config" }
-        - { name: "waybar-style.css", dst: ".config/waybar/style.css" }
-        - { name: "mako-config",      dst: ".config/mako/config" }
-        - { name: "zshrc",            dst: ".zshrc" }
-        - { name: "fuzzel.ini",       dst: ".config/fuzzel/fuzzel.ini" }
-        - { name: "foot.ini",         dst: ".config/foot/foot.ini" }
-        - { name: "kanshi-config",    dst: ".config/kanshi/config" }
-        - { name: "cdf.conf",         dst: ".config/cdf/cdf.conf" }
-        - { name: "quickshell-Settings.qml", dst: ".config/quickshell/Settings.qml" }
+      loop: "{{ generated_links }}"
 
     # Quickshell reads every .qml file in its directory; Settings.qml (colors,
     # outputs) is the generated one above. Set config.shell: quickshell in
