@@ -41,6 +41,7 @@
         - .config/quickshell
         - .config/foot
         - .config/kanshi
+        - .config/cdf
         - .config/systemd/user
         - .local/bin
 
@@ -112,6 +113,7 @@
         - { src: "fuzzel-config",  name: "fuzzel.ini" }
         - { src: "foot-config",    name: "foot.ini" }
         - { src: "kanshi-config",  name: "kanshi-config" }
+        - { src: "cdf-config",     name: "cdf.conf" }
         - { src: "quickshell-settings", name: "quickshell-Settings.qml" }
 
     - name: Symlink generated configs to HOME
@@ -128,6 +130,7 @@
         - { name: "fuzzel.ini",       dst: ".config/fuzzel/fuzzel.ini" }
         - { name: "foot.ini",         dst: ".config/foot/foot.ini" }
         - { name: "kanshi-config",    dst: ".config/kanshi/config" }
+        - { name: "cdf.conf",         dst: ".config/cdf/cdf.conf" }
         - { name: "quickshell-Settings.qml", dst: ".config/quickshell/Settings.qml" }
 
     # Quickshell reads every .qml file in its directory; Settings.qml (colors,
