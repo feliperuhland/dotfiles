@@ -381,6 +381,15 @@
         path: /usr/sbin/semodule
       register: semodule_bin
 
+    # The module build Makefile lives under the active policy's own type
+    # directory on Gentoo (e.g. /usr/share/selinux/mcs/include/Makefile),
+    # not the generic /usr/share/selinux/devel/ path Fedora uses.
+    - name: Read SELinux policy type
+      ansible.builtin.command: awk -F= '/^SELINUXTYPE=/ {print $2}' /etc/selinux/config
+      register: selinuxtype
+      changed_when: false
+      when: selinux and semodule_bin.stat.exists
+
     - name: Check SELinux in the kernel
       ansible.builtin.stat:
         path: /sys/fs/selinux
@@ -408,7 +417,7 @@
       when: selinux and semodule_bin.stat.exists
 
     - name: Compile SELinux modules
-      ansible.builtin.command: make -f /usr/share/selinux/devel/Makefile
+      ansible.builtin.command: make -f /usr/share/selinux/{{ selinuxtype.stdout | trim }}/include/Makefile
       args:
         chdir: /tmp/dotfiles-selinux-build
       when: selinux and semodule_bin.stat.exists and selinux_modules | length > 0
