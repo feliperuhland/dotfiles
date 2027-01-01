@@ -25,6 +25,7 @@
     cmdline_managed_elsewhere: "{{ config.power.hibernate.cmdline_managed_elsewhere | default(false) }}"
     hibernating_actions: [hibernate, hybrid-sleep, suspend-then-hibernate]
     dracut_dropin: /etc/dracut.conf.d/50-dotfiles-resume.conf
+    is_btrfs: "{{ swap_fs.stdout.split()[1] == 'btrfs' }}"
   tasks:
     - name: Create systemd drop-in directories
       ansible.builtin.file:
@@ -42,19 +43,83 @@
       register: swap_fs
       changed_when: false
 
-    - name: Refuse Btrfs (filefrag offsets are wrong there)
-      ansible.builtin.assert:
-        that: swap_fs.stdout.split()[1] != "btrfs"
-        fail_msg: "{{ swapfile }} is on Btrfs; resume_offset needs btrfs inspect-internal, not supported here"
+    - name: Check btrfs-progs
+      ansible.builtin.command: which btrfs
+      register: btrfs_bin
+      changed_when: false
+      failed_when: false
+      when: is_btrfs
+
+    # map-swapfile (needed below for resume_offset) is btrfs-progs 5.0+.
+    - name: Check btrfs-progs supports map-swapfile
+      ansible.builtin.command: btrfs inspect-internal map-swapfile --help
+      register: btrfs_map_swapfile_help
+      changed_when: false
+      failed_when: false
+      when: is_btrfs and btrfs_bin.rc == 0
+
+    - name: Refuse Btrfs without a new enough btrfs-progs
+      ansible.builtin.fail:
+        msg: >-
+          {{ swapfile }} is on Btrfs, which needs `btrfs inspect-internal
+          map-swapfile` (btrfs-progs 5.0+) for resume_offset; install or
+          upgrade sys-fs/btrfs-progs and run `dotfiles system` again.
+      when: is_btrfs and (btrfs_bin.rc != 0 or btrfs_map_swapfile_help.rc != 0)
 
     - name: Check swap file
       ansible.builtin.stat:
         path: "{{ swapfile }}"
       register: swapfile_stat
 
+    # A plain mkswap --file silently produces a swapfile the kernel can't
+    # resume from here: Btrfs needs it NOCOW (set before any data is
+    # written) and uncompressed, or the extents mkswap/fallocate write
+    # don't match what map-swapfile and the kernel's resume code expect.
+    - name: Read the existing Btrfs swapfile's attributes
+      ansible.builtin.command: lsattr {{ swapfile }}
+      register: swapfile_attrs
+      changed_when: false
+      when: is_btrfs and swapfile_stat.stat.exists
+
+    - name: Refuse an existing Btrfs swapfile without NOCOW
+      ansible.builtin.fail:
+        msg: >-
+          {{ swapfile }} exists but isn't NOCOW (lsattr: {{ swapfile_attrs.stdout }});
+          a COW swapfile corrupts itself under load. Delete it and run
+          `dotfiles system` again so it's recreated correctly.
+      when: is_btrfs and swapfile_stat.stat.exists and 'C' not in swapfile_attrs.stdout.split()[0]
+
+    - name: Create an empty Btrfs swapfile
+      ansible.builtin.command:
+        argv: [truncate, -s, "0", "{{ swapfile }}"]
+      when: is_btrfs and not swapfile_stat.stat.exists
+
+    - name: Mark the Btrfs swapfile NOCOW
+      ansible.builtin.command: chattr +C {{ swapfile }}
+      when: is_btrfs and not swapfile_stat.stat.exists
+
+    - name: Disable compression on the Btrfs swapfile
+      ansible.builtin.command:
+        argv: [btrfs, property, set, "{{ swapfile }}", compression, ""]
+      when: is_btrfs and not swapfile_stat.stat.exists
+
+    - name: Preallocate the Btrfs swapfile
+      ansible.builtin.command: fallocate --length {{ power.hibernate.swapfile_size }} {{ swapfile }}
+      when: is_btrfs and not swapfile_stat.stat.exists
+
+    - name: Restrict the Btrfs swapfile's permissions
+      ansible.builtin.file:
+        path: "{{ swapfile }}"
+        mode: "0600"
+      when: is_btrfs and not swapfile_stat.stat.exists
+
+    - name: Format the Btrfs swapfile
+      ansible.builtin.command: mkswap -U clear {{ swapfile }}
+      when: is_btrfs and not swapfile_stat.stat.exists
+
     - name: Create swap file
       ansible.builtin.command: mkswap -U clear --size {{ power.hibernate.swapfile_size }} --file {{ swapfile }}
-      when: not swapfile_stat.stat.exists
+      when: not is_btrfs and not swapfile_stat.stat.exists
 
     - name: Swap file in fstab
       ansible.builtin.lineinfile:
@@ -71,16 +136,25 @@
       ansible.builtin.command: swapon {{ swapfile }}
       when: swapfile not in active_swaps.stdout_lines
 
+    # filefrag's physical offset is wrong on Btrfs (extents can move under
+    # CoW); map-swapfile -r asks Btrfs itself for the resume_offset.
     - name: Read swap file physical offset
       ansible.builtin.shell: filefrag -v {{ swapfile }} | awk '$1=="0:" {print substr($4, 1, length($4)-2)}'
-      register: swap_offset
+      register: swap_offset_filefrag
       changed_when: false
+      when: not is_btrfs
+
+    - name: Read swap file resume offset (Btrfs)
+      ansible.builtin.command: btrfs inspect-internal map-swapfile -r {{ swapfile }}
+      register: swap_offset_btrfs
+      changed_when: false
+      when: is_btrfs
 
     - name: Build resume kernel parameters
       ansible.builtin.set_fact:
         resume_args:
           - "resume=UUID={{ swap_fs.stdout.split()[0] }}"
-          - "resume_offset={{ swap_offset.stdout | trim }}"
+          - "resume_offset={{ (swap_offset_btrfs.stdout if is_btrfs else swap_offset_filefrag.stdout) | trim }}"
 
     # initramfs
 

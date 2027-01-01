@@ -178,6 +178,8 @@ dotfiles        Entry point script
 - kanshi
 - nftables
 - dracut (initramfs, for the hibernate resume hook)
+- sys-fs/btrfs-progs 5.0+, only if the swap file is on Btrfs (needs
+  `btrfs inspect-internal map-swapfile` for resume_offset)
 - sys-kernel/selinux-sources or a `selinux` kernel USE flag, `sys-apps/policycoreutils`,
   `sys-apps/checkpolicy`, `sec-policy/selinux-base-policy` (the `selinux/`
   policy modules; only with `selinux: true`)
